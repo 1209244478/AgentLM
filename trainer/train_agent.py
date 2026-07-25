@@ -300,12 +300,34 @@ def rl_train_epoch(epoch, loader, iters, rollout_engine, ref_model, reward_model
             ckp = f'{args.save_dir}/{args.save_weight}_{lm_config.hidden_size}{moe_suffix}.pth'
             raw_model = model.module if isinstance(model, DistributedDataParallel) else model
             raw_model = getattr(raw_model, '_orig_mod', raw_model)
-            state_dict = raw_model.state_dict()
-            torch.save({k: v.half().cpu() for k, v in state_dict.items()}, ckp)
-            lm_checkpoint(lm_config, weight=args.save_weight, model=model, optimizer=optimizer,
-                         epoch=epoch, step=step, wandb=wandb, save_dir='../checkpoints', scheduler=scheduler)
+
+            # 保存前快速验证：生成一段文本检查是否退化
+            with torch.no_grad():
+                test_input = tokenizer.apply_chat_template(
+                    [{"role": "user", "content": "你好"}],
+                    tokenize=True, add_generation_prompt=True, return_tensors="pt"
+                ).to(args.device)
+                test_out = raw_model.generate(test_input, max_new_tokens=50, do_sample=False)[0]
+                test_text = tokenizer.decode(test_out[test_input.shape[1]:], skip_special_tokens=True)
+
+            # 检测退化：重复率过高
+            is_degenerate = False
+            if len(test_text) > 10:
+                chars = [test_text[i:i+3] for i in range(len(test_text)-2)]
+                if len(chars) > 3:
+                    rep = (len(chars) - len(set(chars))) / max(len(chars), 1)
+                    is_degenerate = rep > 0.6
+
+            if is_degenerate:
+                Logger(f'WARNING: Model degenerated at step {step}! test_output="{test_text[:50]}..." Skip saving.')
+            else:
+                state_dict = raw_model.state_dict()
+                torch.save({k: v.half().cpu() for k, v in state_dict.items()}, ckp)
+                Logger(f'Saved checkpoint to {ckp} (test: "{test_text[:30]}")')
+                lm_checkpoint(lm_config, weight=args.save_weight, model=model, optimizer=optimizer,
+                             epoch=epoch, step=step, wandb=wandb, save_dir='../checkpoints', scheduler=scheduler)
+                del state_dict
             model.train()
-            del state_dict
 
         if step % args.save_interval == 0 or step == iters: rollout_engine.update_policy(model)
 

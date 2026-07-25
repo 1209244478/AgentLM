@@ -154,12 +154,15 @@ train_m3() {
     python train_agent.py \
       --config "$CONFIG" \
       --epochs 1 \
-      --batch_size 2 \
-      --learning_rate 3e-7 \
-      --accumulation_steps 8 \
+      --batch_size 4 \
+      --learning_rate 1e-7 \
+      --accumulation_steps 4 \
       --max_turns 5 \
+      --num_generations 4 \
+      --beta 0.2 \
       --system_prompt_type react \
       --loss_type cispo \
+      --save_interval 100 \
       --from_weight "full_sft" \
       --save_weight "agent" \
       --num_workers 2

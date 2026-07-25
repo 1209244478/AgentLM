@@ -269,6 +269,15 @@ def calculate_honest_rewards(prompts, completions, gt_batch, tools_batch, num_ge
             rep_ratio = (len(ngrams) - len(set(ngrams))) / max(len(ngrams), 1)
             reward -= min(0.5, rep_ratio * 2)
 
+        # 严重退化检测：短文本高频重复（如 "oinoinoin"），直接重罚
+        if len(final_answer) > 20:
+            # 检查是否由极少数独特 token 反复组成
+            char_ngrams = [final_answer[i:i+4] for i in range(len(final_answer)-3)]
+            if len(char_ngrams) > 5:
+                char_rep = (len(char_ngrams) - len(set(char_ngrams))) / max(len(char_ngrams), 1)
+                if char_rep > 0.7:
+                    reward = -3.0  # 严重退化，直接最低分
+
         rewards[idx] = max(min(reward, 3.0), -3.0)
 
     return rewards
