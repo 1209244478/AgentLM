@@ -154,10 +154,12 @@ train_m3() {
     python train_agent.py \
       --config "$CONFIG" \
       --epochs 1 \
-      --batch_size 4 \
+      --batch_size 2 \
       --learning_rate 1e-7 \
-      --accumulation_steps 4 \
-      --max_turns 5 \
+      --accumulation_steps 8 \
+      --max_turns 3 \
+      --max_gen_len 512 \
+      --max_total_len 2048 \
       --num_generations 4 \
       --beta 0.2 \
       --system_prompt_type react \
