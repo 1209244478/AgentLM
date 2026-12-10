@@ -17,7 +17,7 @@ def convert_torch2transformers(torch_path, transformers_path, lm_config, dtype=t
     OmniConfig.register_for_auto_class()
     MiniMindOmni.register_for_auto_class("AutoModelForCausalLM")
     model = MiniMindOmni(lm_config, audio_encoder_path="../model/SenseVoiceSmall", vision_model_path="../model/siglip2-base-p32-256-ve")
-    state_dict = torch.load(torch_path, map_location='cpu')
+    state_dict = torch.load(torch_path, map_location='cpu', weights_only=True)
     model.load_state_dict(state_dict, strict=False)
     model = model.to(dtype)
     params = sum(p.numel() for p in model.parameters()) / 1e6

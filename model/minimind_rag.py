@@ -30,7 +30,8 @@ class MiniMindRAG:
     在推理时自动检索相关文档片段并注入到上下文中。
 
     用法:
-        rag = MiniMindRAG(working_dir="./rag_cache")
+        rag = MiniMindRAG(working_dir="./rag_cache",
+                          embedding_func=my_embed, llm_func=my_llm)
         rag.insert("文档内容...")
         result = rag.query_with_model("用户问题", model, tokenizer)
     """
@@ -40,6 +41,12 @@ class MiniMindRAG:
             raise ImportError(
                 "Mini-RAG 未安装。请确保 mini-RAG 目录存在于项目根目录下，"
                 "并安装其依赖：pip install -r mini-RAG/requirements.txt"
+            )
+        if embedding_func is None or llm_func is None:
+            raise ValueError(
+                "MiniMindRAG 必须显式传入 embedding_func 和 llm_func；"
+                "MiniRAG 初始化会对 llm_model_func 调用 functools.partial，"
+                "传入 None 会在构造期直接抛 TypeError。"
             )
         self.working_dir = working_dir
         self.rag = MiniRAG(

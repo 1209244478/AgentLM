@@ -1,4 +1,7 @@
-import math, torch, torch.nn.functional as F
+import math
+import warnings
+import torch
+import torch.nn.functional as F
 from torch import nn
 from transformers.activations import ACT2FN
 from transformers import PreTrainedModel, GenerationMixin, PretrainedConfig
@@ -74,6 +77,32 @@ class MiniMindConfig(PretrainedConfig):
         self.msa_topk_ratio = kwargs.get("msa_topk_ratio", 0.06)
         self.msa_idx_dim = kwargs.get("msa_idx_dim", 128)
         self.msa_fallback_len = kwargs.get("msa_fallback_len", 256)
+        ### MiMo-V2.6: hybrid sliding-window attention (SWA + global)
+        self.hybrid_swa_enabled = kwargs.get("hybrid_swa_enabled", False)
+        self.swa_window = kwargs.get("swa_window", 128)
+        self.global_attn_every = kwargs.get("global_attn_every", 8)
+        ### MiniMax-M4: MSA2 (128Q:1KV, 16-token blocks, top-k blocks)
+        self.msa2_enabled = kwargs.get("msa2_enabled", False)
+        self.msa2_kv_heads = kwargs.get("msa2_kv_heads", 1)
+        self.msa2_block_size = kwargs.get("msa2_block_size", 16)
+        self.msa2_topk_blocks = kwargs.get("msa2_topk_blocks", 128)
+        self.msa2_rope_dim = kwargs.get("msa2_rope_dim", 64)
+        self.msa2_idx_heads = kwargs.get("msa2_idx_heads", 16)
+        self.msa2_idx_dim = kwargs.get("msa2_idx_dim", 64)
+        self.msa2_fallback_len = kwargs.get("msa2_fallback_len", 256)
+        ### DeepSeek-V4.1-Flash: Engram conditional memory + CSA2 + single-pass mHC
+        self.engram_enabled = kwargs.get("engram_enabled", False)
+        self.engram_ngrams = kwargs.get("engram_ngrams", [2, 3, 4])
+        self.engram_hash_heads = kwargs.get("engram_hash_heads", 2)
+        self.engram_table_size = kwargs.get("engram_table_size", 65536)
+        self.engram_dim = kwargs.get("engram_dim", 64)
+        self.engram_mix = kwargs.get("engram_mix", 0.1)
+        self.csa2_enabled = kwargs.get("csa2_enabled", False)
+        self.csa2_pool_blocks = kwargs.get("csa2_pool_blocks", 2048)
+        self.csa2_topk = kwargs.get("csa2_topk", 512)
+        self.single_pass_mhc = kwargs.get("single_pass_mhc", False)
+        ### MiMo-V2.6: DFlash-style parallel draft head
+        self.draft_tokens = kwargs.get("draft_tokens", 0)
 
 # 🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏
 #                                     MiniMind Model
@@ -669,6 +698,15 @@ class MiniMindBlock(nn.Module):
         attn_type = getattr(config, 'attention_type', 'standard')
         if getattr(config, 'mamba_hybrid', False) and layer_id < int(config.num_hidden_layers * getattr(config, 'mamba_ratio', 0.5)):
             self.self_attn = MambaLayer(config)
+        elif getattr(config, 'msa2_enabled', False):
+            from model.model_advanced import MiniMaxSparseAttentionV2
+            self.self_attn = MiniMaxSparseAttentionV2(config)
+        elif getattr(config, 'hybrid_swa_enabled', False):
+            from model.model_advanced import SlidingWindowAttention
+            every = max(1, getattr(config, 'global_attn_every', 8))
+            is_global = (layer_id == 0 or layer_id == config.num_hidden_layers - 1
+                         or (layer_id + 1) % every == 0)
+            self.self_attn = Attention(config) if is_global else SlidingWindowAttention(config)
         elif getattr(config, 'msa_enabled', False):
             from model.model_advanced import MiniMaxSparseAttention
             self.self_attn = MiniMaxSparseAttention(config)
@@ -746,6 +784,11 @@ class MiniMindModel(nn.Module):
                 for l in range(self.num_hidden_layers)
             ])
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        if getattr(config, 'engram_enabled', False):
+            from model.model_advanced import EngramConditionalMemory
+            self.engram = EngramConditionalMemory(config)
+        else:
+            self.engram = None
         freqs_cos, freqs_sin = precompute_freqs_cis(dim=config.head_dim, end=config.max_position_embeddings, rope_base=config.rope_theta, rope_scaling=config.rope_scaling)
         self.register_buffer("freqs_cos", freqs_cos, persistent=False)
         self.register_buffer("freqs_sin", freqs_sin, persistent=False)
@@ -766,6 +809,8 @@ class MiniMindModel(nn.Module):
         else:
             start_pos = past_key_values.len[0]
         hidden_states = self.dropout(self.embed_tokens(input_ids))
+        if self.engram is not None:
+            hidden_states = hidden_states + self.engram(input_ids)
         if self.freqs_cos.device != hidden_states.device:
             self.freqs_cos = self.freqs_cos.to(hidden_states.device)
             self.freqs_sin = self.freqs_sin.to(hidden_states.device)
@@ -807,6 +852,11 @@ class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
         self.mtp_heads = nn.ModuleList([
             MTPHead(self.config, i) for i in range(self.config.mtp_num_heads)
         ]) if self.config.mtp_num_heads > 0 else None
+        if getattr(config, 'draft_tokens', 0) > 0:
+            from model.model_advanced import DFlashDraftHead
+            self.draft_head = DFlashDraftHead(config)
+        else:
+            self.draft_head = None
         self.post_init()
 
     def enable_ttt(self, lr=None, chunk_size=None):
@@ -857,16 +907,56 @@ class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
                 if mtp_loss.item() > 0:
                     loss = loss + self.config.mtp_loss_weight * mtp_loss
         return MoeCausalLMOutputWithPast(loss=loss, aux_loss=aux_loss, logits=logits, past_key_values=past_key_values, hidden_states=hidden_states)
-    
+
+    def _filter_probs(self, logits, temperature, top_k, top_p):
+        x = logits / max(temperature, 1e-6)
+        if top_k > 0:
+            k = min(top_k, x.size(-1))
+            threshold = torch.topk(x, k, dim=-1).values[..., -1:]
+            x = x.masked_fill(x < threshold, float('-inf'))
+        if top_p < 1.0:
+            sorted_logits, sorted_indices = torch.sort(x, descending=True, dim=-1)
+            cumulative = torch.cumsum(F.softmax(sorted_logits, dim=-1), dim=-1)
+            mask = cumulative > top_p
+            mask[..., 1:] = mask[..., :-1].clone()
+            mask[..., 0] = False
+            x = x.masked_fill(mask.scatter(-1, sorted_indices, mask), float('-inf'))
+        return F.softmax(x.float(), dim=-1).type_as(x)
+
+    def _apply_repetition_penalty(self, logits, input_ids, penalty):
+        if penalty == 1.0:
+            return logits
+        out = logits.clone()
+        for i in range(out.shape[0]):
+            seen = torch.unique(input_ids[i])
+            if seen.numel() == 0:
+                continue
+            score = out[i, seen]
+            out[i, seen] = torch.where(score > 0, score / penalty, score * penalty)
+        return out
+
+    def _draft_sample(self, logits, temperature, top_k, top_p, do_sample):
+        probs = self._filter_probs(logits, temperature, top_k, top_p)
+        shape = probs.shape[:-1]
+        flat = probs.reshape(-1, probs.size(-1))
+        if do_sample:
+            return torch.multinomial(flat, 1).squeeze(-1).view(shape)
+        return flat.argmax(dim=-1).view(shape)
+
     # https://github.com/jingyaogong/minimind/discussions/611
     def generate(self, inputs=None, attention_mask=None, max_new_tokens=8192, temperature=0.85, top_p=0.85, top_k=50, eos_token_id=2, streamer=None, use_cache=True, num_return_sequences=1, do_sample=True, repetition_penalty=1.0, use_ttt=False, ttt_interval=64, **kwargs):
         input_ids = kwargs.pop("input_ids", inputs).repeat(num_return_sequences, 1)
         attention_mask = attention_mask.repeat(num_return_sequences, 1) if attention_mask is not None else None
         past_key_values = kwargs.pop("past_key_values", None)
+        use_draft = kwargs.pop("use_draft", True)
+        return_draft_stats = kwargs.pop("return_draft_stats", False)
+        draft_stats = {"proposed": 0, "accepted": 0, "rounds": 0}
         finished = torch.zeros(input_ids.shape[0], dtype=torch.bool, device=input_ids.device)
         ttt_step_counter = 0
         has_linear_or_mamba = getattr(self.config, 'attention_type', 'standard') == 'linear' or getattr(self.config, 'mamba_hybrid', False)
         use_kv_cache = use_cache and not use_ttt and not has_linear_or_mamba
+        if use_draft and self.draft_head is not None and not use_kv_cache:
+            warnings.warn("DFlash 投机解码需要 use_cache=True 且非 TTT/linear/mamba 路径，已自动关闭", RuntimeWarning)
         if use_kv_cache:
             kv_cache = KVCache(
                 n_layers=self.config.num_hidden_layers,
@@ -885,14 +975,20 @@ class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
             # Prefill: process the full prompt at once
             if use_kv_cache:
                 outputs = self.forward(input_ids, attention_mask, kv_cache, use_cache=True, use_ttt=False, **kwargs)
+                prefill_outputs = outputs
                 past_len = input_ids.shape[1]
             else:
+                prefill_outputs = None
                 past_len = 0
             next_token = None
+            start_len = input_ids.shape[1]
             for _ in range(max_new_tokens):
                 if use_kv_cache and past_len > 0:
-                    cur_input = next_token if next_token is not None else input_ids[:, -1:]
-                    outputs = self.forward(cur_input, None, kv_cache, use_cache=True, use_ttt=False, **kwargs)
+                    if next_token is not None:
+                        outputs = self.forward(next_token, None, kv_cache, use_cache=True, use_ttt=False, **kwargs)
+                    else:
+                        outputs = prefill_outputs
+                        prefill_outputs = None
                 else:
                     do_ttt = use_ttt and (ttt_step_counter % ttt_interval == 0 and ttt_step_counter > 0)
                     if do_ttt and use_cache:
@@ -924,8 +1020,81 @@ class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
                 if streamer: streamer.put(next_token.cpu())
                 if eos_token_id is not None:
                     finished |= next_token.squeeze(-1).eq(eos_token_id)
-                    if finished.all(): break
+
+                # DFlash speculative decoding: draft head proposes future tokens,
+                # target model verifies them in one forward pass.
+                if (use_draft and self.draft_head is not None and use_kv_cache
+                        and not use_ttt and not finished.all()):
+                    draft_logits = self._apply_repetition_penalty(
+                        self.draft_head(outputs.hidden_states[:, -1, :]), input_ids, repetition_penalty)
+                    max_extra = max_new_tokens - (input_ids.shape[1] - start_len)
+                    draft_len = min(draft_logits.shape[1], max_extra)
+                    if draft_len > 1:
+                        draft_stats['rounds'] += 1
+                        draft_stats['proposed'] += (draft_len - 1) * input_ids.shape[0]
+                        draft_tokens = self._draft_sample(draft_logits[:, 1:], temperature, top_k, top_p, do_sample)
+                        verify = torch.cat([next_token, draft_tokens], dim=1)
+                        saved_lens = list(kv_cache.len)
+                        vout = self.forward(verify, None, kv_cache, use_cache=True, use_ttt=False, **kwargs)
+                        active, b = ~finished, input_ids.shape[0]
+                        eos = eos_token_id if eos_token_id is not None else 0
+                        emit = [next_token]
+                        for j in range(draft_len - 1):
+                            if not active.any():
+                                break
+                            target_logits = self._apply_repetition_penalty(vout.logits[:, j, :], input_ids, repetition_penalty)
+                            target_probs = self._filter_probs(target_logits, temperature, top_k, top_p)
+                            draft_probs = self._filter_probs(draft_logits[:, j + 1, :], temperature, 0, 1.0)
+                            token_j = draft_tokens[:, j]
+                            p_t = target_probs.gather(1, token_j[:, None]).squeeze(1)
+                            p_d = draft_probs.gather(1, token_j[:, None]).squeeze(1).clamp_min(1e-8)
+                            if do_sample:
+                                accepted = (torch.rand(b, device=token_j.device) <= (p_t / p_d).clamp(max=1.0)) & active
+                            else:
+                                accepted = (target_probs.argmax(dim=-1) == token_j) & active
+                            rejected = active & ~accepted
+                            if rejected.any():
+                                if do_sample:
+                                    residual = (target_probs - draft_probs).clamp_min(0)
+                                    residual = residual / residual.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+                                    correction = torch.multinomial(residual, 1).squeeze(-1)
+                                else:
+                                    correction = target_probs.argmax(dim=-1)
+                                col = torch.where(accepted, token_j,
+                                                  torch.where(rejected, correction, token_j.new_full((b,), eos)))
+                            else:
+                                col = torch.where(accepted, token_j, token_j.new_full((b,), eos))
+                            emit.append(col[:, None])
+                            draft_stats['accepted'] += int(accepted.sum().item())
+                            active = active & accepted
+                        if active.any():
+                            bonus_logits = self._apply_repetition_penalty(
+                                vout.logits[:, draft_len - 1, :], input_ids, repetition_penalty)
+                            bonus = self._draft_sample(bonus_logits, temperature, top_k, top_p, do_sample)
+                            emit.append(torch.where(active, bonus, bonus.new_full((b,), eos))[:, None])
+                        emitted = torch.cat(emit, dim=1)
+                        kv_cache.len = saved_lens
+                        feed_out = self.forward(emitted[:, :-1], None, kv_cache,
+                                                use_cache=True, use_ttt=False, **kwargs)
+                        extra = emitted[:, 1:]
+                        if extra.shape[1] > 0:
+                            input_ids = torch.cat([input_ids, extra], dim=1)
+                            past_len += extra.shape[1]
+                            if streamer: streamer.put(extra.cpu())
+                            if eos_token_id is not None:
+                                finished |= extra.eq(eos_token_id).any(dim=1)
+                        outputs = feed_out
+                        next_token = emitted[:, -1:]
+
+                if eos_token_id is not None and finished.all(): break
+                if input_ids.shape[1] - start_len >= max_new_tokens: break
             if streamer: streamer.end()
-        if kwargs.get("return_kv"):
-            return {'generated_ids': input_ids, 'past_kv': kv_cache.to_legacy_format() if kv_cache else past_key_values}
+        self._last_draft_stats = draft_stats
+        if return_draft_stats or kwargs.get("return_kv"):
+            result = {'generated_ids': input_ids}
+            if kwargs.get("return_kv"):
+                result['past_kv'] = kv_cache.to_legacy_format() if kv_cache else past_key_values
+            if return_draft_stats:
+                result['draft_stats'] = draft_stats
+            return result
         return input_ids

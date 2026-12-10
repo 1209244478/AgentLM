@@ -17,7 +17,7 @@ from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader, DistributedSampler
 from model.model_minimind import MiniMindConfig
 from dataset.lm_dataset import PretrainDataset
-from trainer.trainer_utils import get_lr, Logger, is_main_process, lm_checkpoint, init_distributed_mode, setup_seed, init_model, SkipBatchSampler
+from trainer.trainer_utils import get_lr, Logger, is_main_process, lm_checkpoint, init_distributed_mode, setup_seed, init_model, SkipBatchSampler, create_muon_optimizer, wrap_training_model
 
 warnings.filterwarnings('ignore')
 
@@ -106,6 +106,13 @@ if __name__ == "__main__":
     parser.add_argument("--use_wandb", action="store_true", help="是否使用wandb")
     parser.add_argument("--wandb_project", type=str, default="MiniMind-Pretrain", help="wandb项目名")
     parser.add_argument("--use_compile", default=0, type=int, choices=[0, 1], help="是否使用torch.compile加速（0=否，1=是）")
+    parser.add_argument('--optimizer', default='adamw', type=str, choices=['adamw', 'muon'],
+                        help="优化器: adamw (默认) | muon")
+    parser.add_argument('--ns_steps', default=5, type=int, help="Muon Newton-Schulz 迭代步数")
+    parser.add_argument('--gradient_checkpointing', default=0, type=int, choices=[0, 1],
+                        help="启用梯度检查点，以时间换显存（0=否，1=是）")
+    parser.add_argument('--use_fsdp', default=0, type=int, choices=[0, 1],
+                        help="使用 FullyShardedDataParallel 替代 DDP（需 torchrun 启动）")
     args = parser.parse_args()
 
     # ========== 1. 初始化环境和随机种子 ==========
@@ -143,7 +150,11 @@ if __name__ == "__main__":
     train_ds = PretrainDataset(args.data_path, tokenizer, max_length=args.max_seq_len)
     train_sampler = DistributedSampler(train_ds) if dist.is_initialized() else None
     scaler = torch.cuda.amp.GradScaler(enabled=(args.dtype == 'float16'))
-    optimizer = optim.AdamW(model.parameters(), lr=args.learning_rate)
+    if args.optimizer == 'muon':
+        optimizer = create_muon_optimizer(model, lr=args.learning_rate, weight_decay=0.1, ns_steps=args.ns_steps)
+        Logger(f'优化器: Muon (MixedMuonAdamW), ns_steps={args.ns_steps}')
+    else:
+        optimizer = optim.AdamW(model.parameters(), lr=args.learning_rate)
     
     # ========== 6. 从ckp恢复状态 ==========
     start_epoch, start_step = 0, 0
@@ -155,11 +166,7 @@ if __name__ == "__main__":
         start_step = ckp_data.get('step', 0)
     
     # ========== 7. 编译和分布式包装 ==========
-    if args.use_compile == 1:
-        model = torch.compile(model)
-        Logger('torch.compile enabled')
-    if dist.is_initialized():
-        model = DistributedDataParallel(model, device_ids=[local_rank])
+    model = wrap_training_model(model, args, local_rank=local_rank)
     
     # ========== 8. 开始训练 ==========
     for epoch in range(start_epoch, args.epochs):

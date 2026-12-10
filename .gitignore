@@ -24,6 +24,7 @@ dataset/*.json
 .idea/
 .vscode/
 *.swp
+.workbuddy/
 
 # Python
 *.egg-info/

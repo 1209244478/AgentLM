@@ -1,6 +1,11 @@
 """
-DeepSeek V4 高级架构模块：mHC + CSA + MSA
+高级架构模块：mHC + CSA + MSA + 2026 前沿特性轻量迁移
 基于 arxiv:2512.24880 (mHC) 的流形约束超连接 + CSA 压缩稀疏注意力 + MSA 稀疏注意力
+
+新增（默认关闭，通过 MiniMindConfig 开关启用）：
+- DeepSeek-V4.1-Flash: Single-Pass mHC、CSA2 层次索引器、Engram 条件记忆
+- MiniMax-M4: MSA2（128Q:1KV / 16-token 块 / top-k / 2 层前瞻）、Muon 10 步 NS
+- MiMo-V2.6-Pro: Hybrid-SWA（窗口 128 + 全局兜底）、DFlash 并行草稿头
 
 ============================================================
 mHC: Manifold-Constrained Hyper-Connections
@@ -216,7 +221,8 @@ class MHC_CSABlock(nn.Module):
             from model.model_minimind import Attention
             self.self_attn = Attention(config)
         self.use_mhc = True
-        self.mhc = MHCConnection(config.hidden_size, num_streams=num_streams)
+        mhc_cls = SinglePassMHCConnection if getattr(config, 'single_pass_mhc', False) else MHCConnection
+        self.mhc = mhc_cls(config.hidden_size, num_streams=num_streams)
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         if config.use_moe:
@@ -448,3 +454,327 @@ class MiniMaxSparseAttention(nn.Module):
         topk_indices = self._index_branch(xq, full_k)
         out = self._sparse_attention(xq, full_k, full_v, topk_indices)
         return self.resid_dropout(self.o_proj(out)), past_kv
+
+
+# ============================================================
+# 2026 前沿开源模型特性轻量迁移
+# DeepSeek-V4.1-Flash / MiniMax-M4 / MiMo-V2.6-Pro
+# ============================================================
+
+def apply_partial_rotary_pos_emb(x, cos, sin, rope_dim: int):
+    """MiniMax M4 风格：只旋转前 rope_dim 维，剩余维度保持不变。"""
+    if rope_dim <= 0 or rope_dim >= x.shape[-1]:
+        return apply_rotary_pos_emb(x, cos, sin)
+    half = rope_dim // 2
+    c = cos[..., :rope_dim].unsqueeze(1).to(x.dtype)
+    s = sin[..., :rope_dim].unsqueeze(1).to(x.dtype)
+    x1, x2 = x[..., :half], x[..., half:rope_dim]
+    x_rest = x[..., rope_dim:]
+    return torch.cat([x1 * c[..., :half] - x2 * s[..., :half],
+                      x2 * c[..., half:] + x1 * s[..., half:], x_rest], dim=-1)
+
+
+class SlidingWindowAttention(nn.Module):
+    """MiMo-V2.6 风格滑动窗口注意力：窗口大小可配，KV 不随长上下文线性增长。"""
+
+    def __init__(self, config: MiniMindConfig):
+        super().__init__()
+        self.n_local_heads = config.num_attention_heads
+        self.n_local_kv_heads = config.num_key_value_heads or config.num_attention_heads
+        self.n_rep = self.n_local_heads // self.n_local_kv_heads
+        self.head_dim = config.head_dim
+        self.window = max(1, getattr(config, 'swa_window', 128))
+        self.dropout = config.dropout
+        self.q_proj = nn.Linear(config.hidden_size, self.n_local_heads * self.head_dim, bias=False)
+        self.k_proj = nn.Linear(config.hidden_size, self.n_local_kv_heads * self.head_dim, bias=False)
+        self.v_proj = nn.Linear(config.hidden_size, self.n_local_kv_heads * self.head_dim, bias=False)
+        self.o_proj = nn.Linear(self.n_local_heads * self.head_dim, config.hidden_size, bias=False)
+        self.q_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        self.k_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        self.attn_dropout = nn.Dropout(config.dropout)
+        self.resid_dropout = nn.Dropout(config.dropout)
+        self.flash = hasattr(F, 'scaled_dot_product_attention') and config.flash_attn
+
+    def _window_mask(self, q_len, kv_len, device):
+        key_pos = torch.arange(kv_len, device=device).view(1, kv_len)
+        q_pos = torch.arange(kv_len - q_len, kv_len, device=device).view(q_len, 1)
+        mask = (key_pos > q_pos) | (key_pos < q_pos - self.window + 1)
+        return mask
+
+    def forward(self, x, position_embeddings, past_key_value=None, use_cache=False, attention_mask=None):
+        bsz, seq_len, _ = x.shape
+        xq = self.q_proj(x).view(bsz, seq_len, self.n_local_heads, self.head_dim)
+        xk = self.k_proj(x).view(bsz, seq_len, self.n_local_kv_heads, self.head_dim)
+        xv = self.v_proj(x).view(bsz, seq_len, self.n_local_kv_heads, self.head_dim)
+        xq, xk = self.q_norm(xq), self.k_norm(xk)
+        cos, sin = position_embeddings
+        xq, xk = apply_rotary_pos_emb(xq, xk, cos, sin)
+
+        if past_key_value is not None:
+            is_kv_cache = (isinstance(past_key_value, tuple) and len(past_key_value) == 2
+                           and hasattr(past_key_value[0], 'update'))
+            if is_kv_cache:
+                full_k, full_v = past_key_value[0].update(past_key_value[1], xk, xv)
+            else:
+                full_k = torch.cat([past_key_value[0], xk], dim=1)
+                full_v = torch.cat([past_key_value[1], xv], dim=1)
+        else:
+            full_k, full_v = xk, xv
+        past_kv = (xk, xv) if use_cache else None
+
+        q_t = xq.transpose(1, 2)
+        k_t = repeat_kv(full_k, self.n_rep).transpose(1, 2)
+        v_t = repeat_kv(full_v, self.n_rep).transpose(1, 2)
+        mask = self._window_mask(seq_len, full_k.shape[1], x.device)
+        if self.flash:
+            out = F.scaled_dot_product_attention(
+                q_t, k_t, v_t, attn_mask=mask,
+                dropout_p=self.dropout if self.training else 0.0,
+            )
+        else:
+            scores = (q_t @ k_t.transpose(-2, -1)) / math.sqrt(self.head_dim)
+            scores = scores.masked_fill(mask.unsqueeze(0).unsqueeze(0), float('-inf'))
+            out = self.attn_dropout(F.softmax(scores.float(), dim=-1).type_as(scores)) @ v_t
+        out = out.transpose(1, 2).reshape(bsz, seq_len, -1)
+        return self.resid_dropout(self.o_proj(out)), past_kv
+
+
+class MiniMaxSparseAttentionV2(nn.Module):
+    """MiniMax M4 的 MSA2 轻量版：128Q:1KV + 16-token 块 + top-k 块 + 2 层前瞻索引。"""
+
+    def __init__(self, config: MiniMindConfig):
+        super().__init__()
+        self.n_local_heads = config.num_attention_heads
+        self.n_local_kv_heads = max(1, getattr(config, 'msa2_kv_heads', 1))
+        self.n_rep = self.n_local_heads // self.n_local_kv_heads
+        self.head_dim = config.head_dim
+        self.block_size = max(1, getattr(config, 'msa2_block_size', 16))
+        self.topk_blocks = max(1, getattr(config, 'msa2_topk_blocks', 128))
+        self.rope_dim = getattr(config, 'msa2_rope_dim', 64)
+        self.idx_heads = min(getattr(config, 'msa2_idx_heads', 16), self.n_local_heads)
+        self.idx_dim = getattr(config, 'msa2_idx_dim', 64)
+        self.fallback_len = getattr(config, 'msa2_fallback_len', 256)
+        self.dropout = config.dropout
+        self.q_proj = nn.Linear(config.hidden_size, self.n_local_heads * self.head_dim, bias=False)
+        self.k_proj = nn.Linear(config.hidden_size, self.n_local_kv_heads * self.head_dim, bias=False)
+        self.v_proj = nn.Linear(config.hidden_size, self.n_local_kv_heads * self.head_dim, bias=False)
+        self.o_proj = nn.Linear(self.n_local_heads * self.head_dim, config.hidden_size, bias=False)
+        self.q_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        self.k_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        self.idx_q_proj = nn.Linear(self.head_dim, self.idx_dim, bias=False)
+        self.idx_k_proj = nn.Linear(self.head_dim, self.idx_dim, bias=False)
+        self.idx_compress = nn.Linear(self.idx_dim * 4, self.idx_dim, bias=False)
+        self.attn_dropout = nn.Dropout(config.dropout)
+        self.resid_dropout = nn.Dropout(config.dropout)
+        self.flash = hasattr(F, 'scaled_dot_product_attention') and config.flash_attn
+        self._prefetched_indices = None
+
+    def prefetch_indices(self, xq, full_k):
+        """2 层前瞻入口：可在前一层计算时提前调用，结果在 forward 中复用。"""
+        self._prefetched_indices = self._index_branch(xq, full_k)
+        return self._prefetched_indices
+
+    def _index_branch(self, xq, xk):
+        b, seq_len, n_heads, head_dim = xq.shape
+        kv_len = xk.shape[1]
+        bs = self.block_size
+        n_blocks = (kv_len + bs - 1) // bs
+        pad = n_blocks * bs - kv_len
+        xk_padded = F.pad(xk, (0, 0, 0, 0, 0, pad)) if pad else xk
+        xk_blocks = xk_padded.view(b, n_blocks, bs, self.n_local_kv_heads, head_dim)
+
+        k_feat = self.idx_k_proj(xk_blocks.reshape(b * n_blocks * bs * self.n_local_kv_heads, head_dim))
+        k_feat = k_feat.view(b, n_blocks, bs, self.n_local_kv_heads, self.idx_dim).mean(dim=2)
+        n_groups = (n_blocks + 3) // 4
+        k_feat = F.pad(k_feat, (0, 0, 0, 0, 0, n_groups * 4 - n_blocks))
+        k_feat = k_feat.view(b, n_groups, 4, self.n_local_kv_heads, self.idx_dim)
+        k_feat = k_feat.reshape(b, n_groups, self.n_local_kv_heads, 4 * self.idx_dim)
+        k_feat = self.idx_compress(k_feat)
+
+        q_feat = self.idx_q_proj(xq.reshape(b * seq_len * n_heads, head_dim))
+        q_feat = q_feat.view(b, seq_len, n_heads, self.idx_dim)[:, :, :self.idx_heads]
+        scores = torch.einsum('bshd,bgnd->bsgn', q_feat, k_feat) / math.sqrt(self.idx_dim)
+        scores = scores.mean(dim=2)
+        group_start = torch.arange(n_groups, device=scores.device).view(1, 1, -1) * bs * 4
+        q_pos = torch.arange(seq_len, device=scores.device).view(1, -1, 1)
+        scores.masked_fill_(group_start > q_pos, float('-inf'))
+        k = min(self.topk_blocks, n_groups)
+        _, topk_groups = torch.topk(scores, k=k, dim=-1)
+        topk_indices = topk_groups.unsqueeze(-1) * 4 + torch.arange(4, device=topk_groups.device)
+        topk_indices = topk_indices.clamp(max=n_blocks - 1).reshape(b, seq_len, -1)
+        return topk_indices
+
+    def _sparse_attention(self, xq, xk, xv, topk_indices):
+        b, seq_len, n_heads, head_dim = xq.shape
+        bs = self.block_size
+        kv_len = xk.shape[1]
+        n_blocks = (kv_len + bs - 1) // bs
+        topk = topk_indices.shape[-1]
+        pad = n_blocks * bs - kv_len
+        xk_padded = F.pad(xk, (0, 0, 0, 0, 0, pad)) if pad else xk
+        xv_padded = F.pad(xv, (0, 0, 0, 0, 0, pad)) if pad else xv
+        k_blocks = repeat_kv(xk_padded, self.n_rep).view(b, n_blocks, bs, n_heads, head_dim)
+        v_blocks = repeat_kv(xv_padded, self.n_rep).view(b, n_blocks, bs, n_heads, head_dim)
+        batch_idx = torch.arange(b, device=xq.device).view(b, 1, 1, 1).expand(b, seq_len, n_heads, topk)
+        head_idx = torch.arange(n_heads, device=xq.device).view(1, 1, n_heads, 1).expand(b, seq_len, n_heads, topk)
+        block_idx = topk_indices.unsqueeze(2).expand(-1, -1, n_heads, -1)
+        k_sel = k_blocks[batch_idx, block_idx, :, head_idx]
+        v_sel = v_blocks[batch_idx, block_idx, :, head_idx]
+        k_sel = k_sel.reshape(b, seq_len, n_heads, topk * bs, head_dim)
+        v_sel = v_sel.reshape(b, seq_len, n_heads, topk * bs, head_dim)
+        q_t = xq.transpose(1, 2).unsqueeze(3)
+        scores = (q_t @ k_sel.transpose(1, 2).transpose(-2, -1)).squeeze(3) / math.sqrt(head_dim)
+        key_pos = (block_idx.reshape(b, seq_len, n_heads, topk).unsqueeze(-1) * bs
+                   + torch.arange(bs, device=xq.device).view(1, 1, 1, 1, bs))
+        key_pos = key_pos.reshape(b, seq_len, n_heads, topk * bs).permute(0, 2, 1, 3)
+        q_pos = torch.arange(kv_len - seq_len, kv_len, device=xq.device).view(1, 1, seq_len, 1)
+        scores.masked_fill_(key_pos > q_pos, float('-inf'))
+        attn = self.attn_dropout(F.softmax(scores.float(), dim=-1).type_as(scores))
+        out = (attn.unsqueeze(3) @ v_sel.transpose(1, 2)).squeeze(3)
+        return out.transpose(1, 2).reshape(b, seq_len, -1)
+
+    def _standard_attention(self, xq, xk, xv, kv_len):
+        bsz, q_len, _, _ = xq.shape
+        q_t = xq.transpose(1, 2)
+        k_t = repeat_kv(xk, self.n_rep).transpose(1, 2)
+        v_t = repeat_kv(xv, self.n_rep).transpose(1, 2)
+        if self.flash:
+            out = F.scaled_dot_product_attention(q_t, k_t, v_t, dropout_p=self.dropout if self.training else 0.0,
+                                                 is_causal=q_len > 1)
+        else:
+            scores = (q_t @ k_t.transpose(-2, -1)) / math.sqrt(self.head_dim)
+            if q_len > 1:
+                mask = torch.triu(torch.full((q_len, kv_len), float('-inf'), device=scores.device, dtype=scores.dtype),
+                                  diagonal=kv_len - q_len + 1)
+                scores[:, :, -q_len:, -kv_len:] += mask
+            out = self.attn_dropout(F.softmax(scores.float(), dim=-1).type_as(scores)) @ v_t
+        return out.transpose(1, 2).reshape(bsz, q_len, -1)
+
+    def forward(self, x, position_embeddings, past_key_value=None, use_cache=False, attention_mask=None):
+        bsz, seq_len, _ = x.shape
+        xq = self.q_proj(x).view(bsz, seq_len, self.n_local_heads, self.head_dim)
+        xk = self.k_proj(x).view(bsz, seq_len, self.n_local_kv_heads, self.head_dim)
+        xv = self.v_proj(x).view(bsz, seq_len, self.n_local_kv_heads, self.head_dim)
+        xq, xk = self.q_norm(xq), self.k_norm(xk)
+        cos, sin = position_embeddings
+        xq = apply_partial_rotary_pos_emb(xq, cos, sin, self.rope_dim)
+        xk = apply_partial_rotary_pos_emb(xk, cos, sin, self.rope_dim)
+        if past_key_value is not None:
+            is_kv_cache = (isinstance(past_key_value, tuple) and len(past_key_value) == 2
+                           and hasattr(past_key_value[0], 'update'))
+            if is_kv_cache:
+                full_k, full_v = past_key_value[0].update(past_key_value[1], xk, xv)
+            else:
+                full_k = torch.cat([past_key_value[0], xk], dim=1)
+                full_v = torch.cat([past_key_value[1], xv], dim=1)
+        else:
+            full_k, full_v = xk, xv
+        past_kv = (xk, xv) if use_cache else None
+        if full_k.shape[1] <= self.fallback_len:
+            out = self._standard_attention(xq, full_k, full_v, full_k.shape[1])
+        else:
+            if (self._prefetched_indices is None or self._prefetched_indices.shape[0] != bsz
+                    or self._prefetched_indices.shape[1] != seq_len):
+                self._prefetched_indices = self._index_branch(xq, full_k)
+            out = self._sparse_attention(xq, full_k, full_v, self._prefetched_indices)
+        return self.resid_dropout(self.o_proj(out)), past_kv
+
+
+class EngramConditionalMemory(nn.Module):
+    """DeepSeek-V4.1 风格 Engram：N-gram 多哈希查表，把局部模式从计算中剥离。"""
+
+    def __init__(self, config: MiniMindConfig):
+        super().__init__()
+        self.ngrams = list(getattr(config, 'engram_ngrams', [2, 3, 4]))
+        self.heads = max(1, getattr(config, 'engram_hash_heads', 2))
+        self.table_size = max(16, getattr(config, 'engram_table_size', 65536))
+        self.dim = getattr(config, 'engram_dim', 64)
+        self.mix = getattr(config, 'engram_mix', 0.1)
+        self.tables = nn.ModuleList([
+            nn.ModuleList([nn.Embedding(self.table_size, self.dim) for _ in range(self.heads)])
+            for _ in self.ngrams
+        ])
+        self.salts = nn.Parameter(torch.randint(1, 100000, (len(self.ngrams), self.heads), dtype=torch.long),
+                                  requires_grad=False)
+        self.proj = nn.Linear(self.dim, config.hidden_size, bias=False)
+        nn.init.normal_(self.proj.weight, std=0.02)
+
+    def _hash(self, ids, n, head, salt_row):
+        b, seq = ids.shape
+        salt = int(self.salts[salt_row, head].item())
+        acc = torch.zeros_like(ids, dtype=torch.long)
+        for i in range(n):
+            shifted = F.pad(ids[:, :-i], (i, 0), value=0)[:, :seq] if i > 0 else ids
+            acc = (acc * 1000003 + shifted + salt) % self.table_size
+        return acc
+
+    def forward(self, input_ids):
+        out = None
+        for n, (ngram_idx, tables) in enumerate(zip(self.ngrams, self.tables)):
+            for head, table in enumerate(tables):
+                h = table(self._hash(input_ids, ngram_idx, head, n))
+                out = h if out is None else out + h
+        if out is None:
+            return input_ids.new_zeros((*input_ids.shape, self.dim), dtype=self.proj.weight.dtype)
+        return self.mix * self.proj(out / (len(self.ngrams) * self.heads))
+
+
+class HierarchicalSparseIndexer(nn.Module):
+    """DeepSeek CSA2：首个 Full 层建候选池，后续 Reindex 层只在池内筛选。"""
+
+    def __init__(self, config: MiniMindConfig):
+        super().__init__()
+        self.pool_blocks = getattr(config, 'csa2_pool_blocks', 2048)
+        self.topk = getattr(config, 'csa2_topk', 512)
+        dim = getattr(config, 'csa2_idx_dim', 64)
+        self.q_proj = nn.Linear(config.head_dim, dim, bias=False)
+        self.k_proj = nn.Linear(config.head_dim, dim, bias=False)
+
+    @torch.no_grad()
+    def build_pool(self, q, k):
+        b, seq, n_heads, head_dim = q.shape
+        kv_len = k.shape[1]
+        q_low = self.q_proj(q.mean(dim=2).reshape(b * seq, head_dim)).view(b, seq, -1)
+        k_low = self.k_proj(k.mean(dim=2).reshape(b * kv_len, head_dim)).view(b, kv_len, -1)
+        scores = torch.einsum('bsd,bnd->bsn', q_low, k_low)
+        k = min(self.pool_blocks, scores.shape[-1])
+        return torch.topk(scores, k=k, dim=-1).indices
+
+    def reindex(self, q, k, candidate_pool):
+        b, seq, n_heads, head_dim = q.shape
+        kv_len = k.shape[1]
+        q_low = self.q_proj(q.mean(dim=2).reshape(b * seq, head_dim)).view(b, seq, -1)
+        k_low = self.k_proj(k.mean(dim=2).reshape(b * kv_len, head_dim)).view(b, kv_len, -1)
+        if candidate_pool is not None:
+            pool = candidate_pool[:, 0, :]
+            k_low = torch.gather(k_low, 1, pool.unsqueeze(-1).expand(-1, -1, k_low.shape[-1]))
+        scores = torch.einsum('bsd,bnd->bsn', q_low, k_low)
+        k = min(self.topk, scores.shape[-1])
+        return torch.topk(scores, k=k, dim=-1).indices
+
+
+class SinglePassMHCConnection(MHCConnection):
+    """DeepSeek Single-Pass mHC：把系数预测、输入混合与预归一化融合为一次门控计算。"""
+
+    def forward(self, streams):
+        B = self._sinkhorn_knopp(self.B)
+        A_gate = torch.sigmoid(self.A)
+        C_gate = torch.sigmoid(self.C)
+        pre_out = torch.einsum('bsid,ihd->bsh', streams, A_gate)
+        self._cached_A, self._cached_C, self._cached_B = A_gate, C_gate, B
+        self._cached_pre_out = pre_out
+        return pre_out
+
+
+class DFlashDraftHead(nn.Module):
+    """MiMo DFlash 风格：单次前向并行预测多个未来 token，供投机解码验证。"""
+
+    def __init__(self, config: MiniMindConfig):
+        super().__init__()
+        self.num_tokens = max(1, getattr(config, 'draft_tokens', 7))
+        self.heads = nn.ModuleList([
+            nn.Linear(config.hidden_size, config.vocab_size, bias=False) for _ in range(self.num_tokens)
+        ])
+
+    def forward(self, hidden_states):
+        return torch.stack([head(hidden_states) for head in self.heads], dim=-2)

@@ -132,7 +132,7 @@ def init_model(lm_config, from_weight='pretrain', tokenizer_path='../model', sav
     if from_weight!= 'none':
         moe_suffix = '_moe' if lm_config.use_moe else ''
         weight_path = f'{save_dir}/{from_weight}_{lm_config.hidden_size}{moe_suffix}.pth'
-        weights = torch.load(weight_path, map_location=device)
+        weights = torch.load(weight_path, map_location=device, weights_only=True)
         model.load_state_dict(weights, strict=False)
 
     get_model_params(model, lm_config)
@@ -151,7 +151,7 @@ def init_omni_model(omni_config, from_weight='full_sft', tokenizer_path='../mode
         moe_suffix = '_moe' if omni_config.use_moe else ''
         weight_path = f'{save_dir}/{from_weight}_{omni_config.hidden_size}{moe_suffix}.pth'
         if os.path.exists(weight_path):
-            weights = torch.load(weight_path, map_location=device)
+            weights = torch.load(weight_path, map_location=device, weights_only=True)
             param_shapes = {k: v.shape for k, v in model.named_parameters()}
             incompatible = {k for k, v in weights.items() if k in param_shapes and v.shape != param_shapes[k]}
             if incompatible:
@@ -305,15 +305,15 @@ def newton_schulz_5(G, eps=1e-5, n_iters=5):
 
 
 class Muon(torch.optim.Optimizer):
-    def __init__(self, params, lr=1e-3, momentum=0.95, nesterov=True, weight_decay=0.0):
-        defaults = dict(lr=lr, momentum=momentum, nesterov=nesterov, weight_decay=weight_decay)
+    def __init__(self, params, lr=1e-3, momentum=0.95, nesterov=True, weight_decay=0.0, ns_steps=5):
+        defaults = dict(lr=lr, momentum=momentum, nesterov=nesterov, weight_decay=weight_decay, ns_steps=ns_steps)
         super().__init__(params, defaults)
 
     @torch.no_grad()
     def step(self, closure=None):
         loss = closure() if closure is not None else None
         for group in self.param_groups:
-            lr, momentum, nesterov, wd = group['lr'], group['momentum'], group['nesterov'], group['weight_decay']
+            lr, momentum, nesterov, wd, ns = group['lr'], group['momentum'], group['nesterov'], group['weight_decay'], group['ns_steps']
             for p in group['params']:
                 if p.grad is None: continue
                 grad = p.grad
@@ -326,10 +326,10 @@ class Muon(torch.optim.Optimizer):
                 if grad.dim() < 2:
                     update = buf
                 else:
-                    update = newton_schulz_5(buf, n_iters=5)
+                    update = newton_schulz_5(buf, n_iters=ns)
                     if nesterov:
                         update = momentum * update + grad
-                        update = newton_schulz_5(update, n_iters=5)
+                        update = newton_schulz_5(update, n_iters=ns)
                     m_dim = max(grad.shape[0], grad.reshape(grad.shape[0], -1).shape[1])
                     update = update * (m_dim ** 0.5)
                 p.data.add_(update, alpha=-lr)
@@ -337,15 +337,16 @@ class Muon(torch.optim.Optimizer):
 
 
 class MixedMuonAdamW(torch.optim.Optimizer):
-    def __init__(self, params, lr=1e-3, momentum=0.95, betas=(0.9, 0.999), weight_decay=0.0, eps=1e-8):
-        defaults = dict(lr=lr, momentum=momentum, betas=betas, weight_decay=weight_decay, eps=eps)
+    def __init__(self, params, lr=1e-3, momentum=0.95, betas=(0.9, 0.999), weight_decay=0.0, eps=1e-8, ns_steps=5):
+        defaults = dict(lr=lr, momentum=momentum, betas=betas, weight_decay=weight_decay, eps=eps, ns_steps=ns_steps)
         super().__init__(params, defaults)
 
     @torch.no_grad()
     def step(self, closure=None):
         loss = closure() if closure is not None else None
         for group in self.param_groups:
-            lr, mom, (b1, b2), wd, eps = group['lr'], group['momentum'], group['betas'], group['weight_decay'], group['eps']
+            lr, mom, (b1, b2), wd, eps, ns = (group['lr'], group['momentum'], group['betas'],
+                                              group['weight_decay'], group['eps'], group['ns_steps'])
             for p in group['params']:
                 if p.grad is None: continue
                 grad = p.grad + wd * p.data if wd != 0 else p.grad
@@ -353,7 +354,7 @@ class MixedMuonAdamW(torch.optim.Optimizer):
                 if grad.dim() >= 2 and min(grad.shape[0], grad.shape[-1]) >= 16:
                     if 'muon_buf' not in state: state['muon_buf'] = torch.zeros_like(grad)
                     buf = state['muon_buf'].mul_(mom).add_(grad)
-                    update = newton_schulz_5(buf, n_iters=5)
+                    update = newton_schulz_5(buf, n_iters=ns)
                     scale = max(grad.shape[0], grad.reshape(grad.shape[0], -1).shape[1]) ** 0.5
                     p.data.add_(update * scale, alpha=-lr)
                 else:
@@ -369,5 +370,27 @@ class MixedMuonAdamW(torch.optim.Optimizer):
         return loss
 
 
-def create_muon_optimizer(model, lr=1e-3, momentum=0.95, weight_decay=0.1):
-    return MixedMuonAdamW(model.parameters(), lr=lr, momentum=momentum, weight_decay=weight_decay)
+def create_muon_optimizer(model, lr=1e-3, momentum=0.95, weight_decay=0.1, ns_steps=5):
+    return MixedMuonAdamW(model.parameters(), lr=lr, momentum=momentum, weight_decay=weight_decay, ns_steps=ns_steps)
+
+
+def wrap_training_model(model, args, local_rank=0):
+    """统一应用梯度检查点、torch.compile 与 DDP/FSDP 包装。"""
+    if getattr(args, 'gradient_checkpointing', 0):
+        try:
+            model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        except TypeError:
+            model.gradient_checkpointing_enable()
+        Logger('gradient checkpointing enabled')
+    if getattr(args, 'use_compile', 0) == 1:
+        model = torch.compile(model)
+        Logger('torch.compile enabled')
+    if getattr(args, 'use_fsdp', 0):
+        if not dist.is_initialized():
+            raise RuntimeError('--use_fsdp 需要分布式环境（通过 torchrun 启动）')
+        from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+        model = FSDP(model, use_orig_params=True)
+        Logger('FSDP enabled')
+    elif dist.is_initialized():
+        model = DistributedDataParallel(model, device_ids=[local_rank])
+    return model

@@ -25,7 +25,7 @@ from torch.optim.lr_scheduler import CosineAnnealingLR
 from transformers import AutoTokenizer
 from model.model_minimind import MiniMindConfig, MiniMindForCausalLM
 from dataset.lm_dataset import AgentRLDataset
-from trainer.trainer_utils import Logger, is_main_process, lm_checkpoint, init_distributed_mode, setup_seed, SkipBatchSampler, init_model, LMForRewardModel
+from trainer.trainer_utils import Logger, is_main_process, lm_checkpoint, init_distributed_mode, setup_seed, SkipBatchSampler, init_model, LMForRewardModel, create_muon_optimizer, wrap_training_model
 from trainer.rollout_engine import create_rollout_engine, compute_per_token_logps
 from trainer.agent_tools import TOOLS, MOCK_RESULTS, CHECK_ARGS, parse_tool_calls, execute_tool, SYSTEM_PROMPTS
 
@@ -372,6 +372,13 @@ if __name__ == "__main__":
     parser.add_argument("--use_wandb", action="store_true", help="是否使用wandb记录")
     parser.add_argument("--wandb_project", type=str, default="MiniMind-Agent-RL", help="wandb项目名称")
     parser.add_argument("--use_compile", default=0, type=int, choices=[0, 1], help="是否使用torch.compile")
+    parser.add_argument('--optimizer', default='adamw', type=str, choices=['adamw', 'muon'],
+                        help="优化器: adamw (默认) | muon")
+    parser.add_argument('--ns_steps', default=5, type=int, help="Muon Newton-Schulz 迭代步数")
+    parser.add_argument('--gradient_checkpointing', default=0, type=int, choices=[0, 1],
+                        help="启用梯度检查点，以时间换显存（0=否，1=是）")
+    parser.add_argument('--use_fsdp', default=0, type=int, choices=[0, 1],
+                        help="使用 FullyShardedDataParallel 替代 DDP（需 torchrun 启动）")
     parser.add_argument("--debug_mode", action="store_true", help="调试模式")
     parser.add_argument("--debug_interval", type=int, default=20, help="调试日志间隔")
     parser.add_argument("--thinking_ratio", type=float, default=0.1, help="按概率开启thinking（0.0~1.0）")
@@ -441,7 +448,11 @@ if __name__ == "__main__":
     system_prompt = SYSTEM_PROMPTS.get(args.system_prompt_type, SYSTEM_PROMPTS["default"])
     Logger(f"System prompt type: {args.system_prompt_type}")
     train_sampler = DistributedSampler(train_ds) if dist.is_initialized() else None
-    optimizer = optim.AdamW(model.parameters(), lr=args.learning_rate)
+    if args.optimizer == 'muon':
+        optimizer = create_muon_optimizer(model, lr=args.learning_rate, weight_decay=0.1, ns_steps=args.ns_steps)
+        Logger(f'优化器: Muon (MixedMuonAdamW), ns_steps={args.ns_steps}')
+    else:
+        optimizer = optim.AdamW(model.parameters(), lr=args.learning_rate)
     def collate_fn(batch): return {'messages': [b['messages'] for b in batch], 'tools': [b['tools'] for b in batch], 'gt': [b['gt'] for b in batch]}
     loader_for_count = DataLoader(train_ds, batch_size=args.batch_size, sampler=train_sampler, collate_fn=collate_fn)
     iters = len(loader_for_count)
@@ -456,12 +467,7 @@ if __name__ == "__main__":
         start_epoch = ckp_data['epoch']
         start_step = ckp_data.get('step', 0)
 
-    if args.use_compile == 1:
-        model = torch.compile(model)
-        Logger('torch.compile enabled')
-        rollout_engine.update_policy(model)
-    if dist.is_initialized():
-        model = DistributedDataParallel(model, device_ids=[local_rank])
+    model = wrap_training_model(model, args, local_rank=local_rank)
     rollout_engine.update_policy(model)
 
     metrics_log = []

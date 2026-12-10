@@ -1,4 +1,5 @@
 import argparse
+import json
 import os
 import random
 import time
@@ -17,18 +18,26 @@ warnings.filterwarnings('ignore')
 def init_model(args):
     tokenizer = AutoTokenizer.from_pretrained(args.load_from)
     if 'model' in args.load_from:
-        moe_suffix = '_moe' if args.use_moe else ''
-        ckp = f'./{args.save_dir}/{args.weight}_{args.hidden_size}{moe_suffix}.pth'
-        model = MiniMindOmni(
-            OmniConfig(
-                hidden_size=args.hidden_size, 
-                num_hidden_layers=args.num_hidden_layers, 
+        if getattr(args, 'config', None):
+            with open(args.config, 'r', encoding='utf-8') as f:
+                config_dict = json.load(f)
+            omni_config = OmniConfig(**{
+                k: v for k, v in config_dict.items() if k in OmniConfig().__dict__
+            })
+        else:
+            omni_config = OmniConfig(
+                hidden_size=args.hidden_size,
+                num_hidden_layers=args.num_hidden_layers,
                 use_moe=bool(args.use_moe)
-            ),
+            )
+        moe_suffix = '_moe' if omni_config.use_moe else ''
+        ckp = f'./{args.save_dir}/{args.weight}_{omni_config.hidden_size}{moe_suffix}.pth'
+        model = MiniMindOmni(
+            omni_config,
             audio_encoder_path="./model/SenseVoiceSmall",
             vision_model_path="./model/siglip2-base-p32-256-ve"
         )
-        model.load_state_dict(torch.load(ckp, map_location=args.device), strict=False)
+        model.load_state_dict(torch.load(ckp, map_location=args.device, weights_only=True), strict=False)
     else:
         model = AutoModelForCausalLM.from_pretrained(args.load_from, trust_remote_code=True)
         model.audio_encoder, model.audio_processor = MiniMindOmni.load_sensevoice("./model/SenseVoiceSmall")
@@ -90,6 +99,7 @@ def eval_sample(model, tokenizer, args, idx, prompt, audio_inputs, output_name, 
 def main():
     parser = argparse.ArgumentParser(description="MiniMind-O Chat")
     parser.add_argument('--load_from', default='model', type=str, help="模型加载路径（model=原生torch权重）")
+    parser.add_argument('--config', default=None, type=str, help="模型配置JSON，提供时覆盖 hidden/layers/moe 等参数")
     parser.add_argument('--save_dir', default='out', type=str, help="模型权重目录")
     parser.add_argument('--weight', default='sft_omni', type=str, help="权重名称前缀")
     parser.add_argument('--hidden_size', default=768, type=int, help="隐藏层维度")

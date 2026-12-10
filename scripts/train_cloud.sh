@@ -4,9 +4,14 @@
 #  用法: bash scripts/train_cloud.sh [阶段] [模型规模]
 #  示例:
 #    bash scripts/train_cloud.sh sft 3        # minimind-3 SFT
+#    bash scripts/train_cloud.sh sft 3f       # minimind-3-frontier (SWA + Engram) SFT
+#    bash scripts/train_cloud.sh sft 8m       # minimind-8-moe SFT
 #    bash scripts/train_cloud.sh sft_agent 5  # minimind-5 SFT+工具混合
 #    bash scripts/train_cloud.sh agent 5      # minimind-5 Agent RL
 #    bash scripts/train_cloud.sh all 3        # minimind-3 全流程
+#    bash scripts/train_cloud.sh dpo 3        # SFT 后做 DPO 对齐
+#    bash scripts/train_cloud.sh distill 3    # 知识蒸馏
+#    bash scripts/train_cloud.sh sft_lora 3   # LoRA 微调
 # ============================================================
 
 set -e
@@ -17,11 +22,13 @@ SCALE=${2:-5}
 # ---------- 模型配置映射 ----------
 case $SCALE in
   3) CONFIG="../minimind-3/config.json";       MODEL_NAME="minimind-3";  HIDDEN=768;  LAYERS=8 ;;
-  5) CONFIG="../minimind-3/config.json";       MODEL_NAME="minimind-5";  HIDDEN=1024; LAYERS=12 ;;
+  3f) CONFIG="../minimind-3/config_3_frontier.json"; MODEL_NAME="minimind-3-frontier"; HIDDEN=768; LAYERS=8 ;;
+  5) CONFIG="../minimind-3/config_5.json";     MODEL_NAME="minimind-5";  HIDDEN=1024; LAYERS=12 ;;
   6) CONFIG="../minimind-3/config_6.json";     MODEL_NAME="minimind-6";  HIDDEN=1280; LAYERS=20 ;;
   7) CONFIG="../minimind-3/config_7.json";     MODEL_NAME="minimind-7";  HIDDEN=2048; LAYERS=26 ;;
   8) CONFIG="../minimind-3/config_8.json";     MODEL_NAME="minimind-8";  HIDDEN=4096; LAYERS=32 ;;
-  *) echo "不支持规模: $SCALE (可选: 3/5/6/7/8)"; exit 1 ;;
+  8m) CONFIG="../minimind-3/config_8_moe.json"; MODEL_NAME="minimind-8-moe"; HIDDEN=2048; LAYERS=22 ;;
+  *) echo "不支持规模: $SCALE (可选: 3/3f/5/6/7/8/8m)"; exit 1 ;;
 esac
 
 echo "============================================"
@@ -125,6 +132,59 @@ agent() {
     --num_workers 2
 }
 
+# ---------- 4b. DPO 偏好对齐（SFT -> DPO -> RLAIF） ----------
+dpo() {
+  echo "[4b/5] DPO 对齐..."
+  python train_full_sft.py \
+    --config "$CONFIG" \
+    --stage dpo \
+    --epochs 1 \
+    --batch_size 4 \
+    --learning_rate 4e-8 \
+    --accumulation_steps 4 \
+    --beta 0.1 \
+    --data_path ../dataset/dpo.jsonl \
+    --from_weight "full_sft_${MODEL_NAME}" \
+    --ref_weight "full_sft_${MODEL_NAME}" \
+    --save_weight "dpo_${MODEL_NAME}" \
+    --num_workers 4
+}
+
+# ---------- 4c. 知识蒸馏（教师 -> 学生） ----------
+distill() {
+  echo "[4c/5] 知识蒸馏..."
+  python train_full_sft.py \
+    --config "$CONFIG" \
+    --stage distill \
+    --epochs 2 \
+    --batch_size 16 \
+    --learning_rate 5e-6 \
+    --accumulation_steps 4 \
+    --distill_alpha 0.5 \
+    --distill_temperature 1.5 \
+    --teacher_config "$CONFIG" \
+    --teacher_weight "full_sft_${MODEL_NAME}" \
+    --from_weight "full_sft_${MODEL_NAME}" \
+    --save_weight "full_dist_${MODEL_NAME}" \
+    --num_workers 4
+}
+
+# ---------- 3c. LoRA 微调 ----------
+sft_lora() {
+  echo "[3c/5] LoRA SFT..."
+  python train_full_sft.py \
+    --config "$CONFIG" \
+    --epochs 2 \
+    --batch_size 16 \
+    --learning_rate 1e-4 \
+    --use_lora 1 \
+    --lora_rank 16 \
+    --lora_name "lora_${MODEL_NAME}" \
+    --from_weight "full_sft_${MODEL_NAME}" \
+    --save_weight "lora_${MODEL_NAME}" \
+    --num_workers 4
+}
+
 # ---------- 执行 ----------
 case $STAGE in
   data)   prepare_data ;;
@@ -132,11 +192,15 @@ case $STAGE in
   sft)    prepare_data; sft ;;
   sft_agent) prepare_data; sft ;;
   sft_plain) prepare_data; sft_plain ;;
+  sft_lora) prepare_data; sft_lora ;;
+  dpo)    prepare_data; dpo ;;
+  distill) prepare_data; distill ;;
   agent)  agent ;;
   all)    prepare_data; pretrain; sft; agent ;;
+  all_dpo) prepare_data; pretrain; sft; dpo; agent ;;
   *)
     echo "未知阶段: $STAGE"
-    echo "可选: data / pretrain / sft / sft_agent / sft_plain / agent / all"
+    echo "可选: data / pretrain / sft / sft_agent / sft_plain / sft_lora / dpo / distill / agent / all / all_dpo"
     exit 1
     ;;
 esac

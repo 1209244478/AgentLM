@@ -105,3 +105,28 @@ from modelscope import snapshot_download
 snapshot_download('iic/SenseVoiceSmall', local_dir='model/SenseVoiceSmall')
 snapshot_download('iic/speech_campplus_sv_zh-cn_16k-common', local_dir='model/campplus')
 ```
+
+---
+
+## 6. 2026 前沿特性轻量迁移
+
+`model/model_advanced.py` 在原有 mHC/CSA/MSA 之上，新增了按配置开关启用的实验模块。所有开关默认关闭，不影响既有训练结果。
+
+- **MiMo-V2.6 混合 SWA**：`SlidingWindowAttention` 用 128 token 窗口压低长上下文 KV，按 `global_attn_every` 插入全局注意力层兜底；首层与末层强制全局。
+- **MiniMax-M4 MSA2**：`MiniMaxSparseAttentionV2` 把 KV 头压到 1，采用 16-token 块、top-k 块选择，RoPE 只作用前 64 维；`prefetch_indices()` 预留 2 层前瞻 I/O 重叠入口。
+- **DeepSeek-V4.1 Engram**：`EngramConditionalMemory` 用 2/3/4-gram 多哈希查表提供条件记忆，输出按 `engram_mix` 叠加到 embedding。
+- **DeepSeek CSA2**：`HierarchicalSparseIndexer` 先建候选池再在池内重排 top-k，降低深层索引开销。
+- **Single-Pass mHC**：`SinglePassMHCConnection` 用一次 einsum 完成残差流混合，便于内核融合。
+- **DFlash 草稿头**：`DFlashDraftHead` 并行预测多个未来 token，已接入 `generate()` 的投机解码（目标模型一次前向验证、按概率接受/校正、`max_new_tokens` 硬上限）；`use_draft=False` 可关闭。
+- **可训练档位**：`minimind-3/config_3_frontier.json` 预置 hybrid-SWA + Engram，`train_cloud.sh sft 3f` 可直接训练。
+- **Muon 10 步 NS**：`Muon` / `MixedMuonAdamW` 新增 `ns_steps`，默认 5，可设为 10 对齐 M4 报告；基础 Attention 已含每头 QK-Norm。
+
+工程化补强：
+
+- 三个主训练脚本统一支持 `--optimizer muon`、`--ns_steps`（M4 建议 10）、`--gradient_checkpointing` 与 `--use_fsdp`（需 torchrun）。
+- `train_full_sft.py` 成为统一主线入口：`--stage sft|dpo|distill` 切换阶段，`--use_lora 1` 冻结主干只训练 LoRA；DPO 需要参考模型，蒸馏需要教师模型/配置。`train_cloud.sh` 增加 `dpo` / `distill` / `sft_lora` / `all_dpo` 阶段。
+- `generate()` 的 DFlash 路径对草稿/bonus 应用重复惩罚，记录接受率（`return_draft_stats=True` 或 `model._last_draft_stats`），不支持时给出警告。
+- 推理/转换脚本的 `torch.load` 改为 `weights_only=True`；`MiniMindRAG` 构造器对缺失函数显式报错。
+- `tests/test_frontier_features.py` 提供 43 项回归检查，覆盖配置预设、新模块、生成路径、优化器参数以及 SFT/DPO/蒸馏三阶段小样本训练。
+
+未迁移部分（需集群级系统）：CED 非对称编解码、FP4 KV Cache、SWA 有界重放、MFlashKV 的 SSD 卸载、全模态编码器与大规模异步 RL 环境。

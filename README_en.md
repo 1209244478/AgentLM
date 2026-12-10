@@ -256,10 +256,23 @@ Transformer Decoder-Only architecture aligned with `Qwen3 / Qwen3-MoE` ecosystem
 |--------|-------------|--------|------------|
 | minimind-3 | 768 | 8 | ~64M |
 | minimind-3-moe | 768 | 8 | ~198M-A64M |
-| minimind-5 | 1024 | 12 | ~186M |
-| minimind-6 | 1280 | 20 | ~500M |
-| minimind-7 | 2048 | 26 | ~1.5B |
-| minimind-8 | 4096 | 32 | ~6.1B |
+| minimind-5 | 1024 | 12 | ~108M |
+| minimind-6 | 1280 | 20 | ~393M |
+| minimind-7 | 2048 | 26 | ~1.39B |
+| minimind-8 | 4096 | 32 | ~5.78B |
+| minimind-8-moe | 2048 | 22 | ~6.37B total / ~2B active |
+
+> Parameter counts are recalculated with the actual tokenizer vocabulary size of 6400 (older numbers assumed 32000 and were inflated).
+
+A ready-to-train hybrid-SWA + Engram preset is available at `minimind-3/config_3_frontier.json`:
+
+```bash
+bash scripts/train_cloud.sh sft 3f
+python eval_llm.py --config minimind-3/config_3_frontier.json \
+  --weight full_sft_minimind-3-frontier
+```
+
+Main trainers expose `--optimizer muon`, `--ns_steps`, `--gradient_checkpointing`, and `--use_fsdp` (requires torchrun). LoRA, DPO and distillation are integrated into `train_full_sft.py` via `--stage sft|dpo|distill` and `--use_lora 1`; recommended chain: `SFT → DPO (optional) → RLAIF → Agent RL`. `train_cloud.sh` adds `dpo`, `distill`, `sft_lora` and `all_dpo` stages. Run the regression suite with `python tests/test_frontier_features.py`.
 
 ### Advanced Modules
 

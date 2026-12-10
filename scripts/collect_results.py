@@ -20,8 +20,8 @@ def load_json(path):
 
 def get_model_label(name):
     """从权重名推断模型标签"""
-    size_map = {"768": "minimind-3 (64M)", "1024": "minimind-5 (186M)",
-                "1280": "minimind-6 (500M)", "2048": "minimind-7 (1.5B)"}
+    size_map = {"768": "minimind-3 (64M)", "1024": "minimind-5 (108M)",
+                "1280": "minimind-6 (393M)", "2048": "minimind-7 (1.39B)"}
     parts = name.rsplit("_", 1)
     if len(parts) == 2 and parts[1] in size_map:
         return size_map[parts[1]], parts[0], parts[1]

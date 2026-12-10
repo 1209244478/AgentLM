@@ -6,5 +6,8 @@ modelscope>=1.20.0
 swanlab>=0.5.0
 flask>=3.0
 flask-cors>=6.0
-# torch 请根据 CUDA 版本安装:
+torch>=2.0.0
+datasets>=2.14.0
+requests>=2.31.0
+# GPU 用户请按 CUDA 版本覆盖安装:
 # pip install torch --index-url https://download.pytorch.org/whl/cu121

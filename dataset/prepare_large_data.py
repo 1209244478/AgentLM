@@ -3,9 +3,9 @@
 支持从多个开源数据源下载、清洗、合并数据，为不同规模的 MiniMind 模型准备训练数据。
 
 推荐数据规模:
-  - minimind-6 (~500M):  pretrain ~50B tokens,  SFT ~2M 条
-  - minimind-7 (~1.5B):  pretrain ~200B tokens, SFT ~5M 条
-  - minimind-8 (~6B):    pretrain ~1T tokens,   SFT ~10M 条
+  - minimind-6 (~393M):  pretrain ~50B tokens,  SFT ~2M 条
+  - minimind-7 (~1.39B): pretrain ~200B tokens, SFT ~5M 条
+  - minimind-8 (~5.78B): pretrain ~1T tokens,   SFT ~10M 条
 
 用法:
   python dataset/prepare_large_data.py --scale medium --output_dir dataset/
@@ -24,21 +24,21 @@ DATA_DIR = os.path.dirname(os.path.abspath(__file__))
 
 SCALE_CONFIG = {
     "small": {
-        "desc": "minimind-6 (~500M) 数据规模",
+        "desc": "minimind-6 (~393M) 数据规模",
         "pretrain_target_tokens": 50_000_000_000,
         "sft_target_samples": 2_000_000,
         "pretrain_output": "pretrain_large.jsonl",
         "sft_output": "sft_large.jsonl",
     },
     "medium": {
-        "desc": "minimind-7 (~1.5B) 数据规模",
+        "desc": "minimind-7 (~1.39B) 数据规模",
         "pretrain_target_tokens": 200_000_000_000,
         "sft_target_samples": 5_000_000,
         "pretrain_output": "pretrain_xl.jsonl",
         "sft_output": "sft_xl.jsonl",
     },
     "large": {
-        "desc": "minimind-8 (~6B) 数据规模",
+        "desc": "minimind-8 (~5.78B) 数据规模",
         "pretrain_target_tokens": 1_000_000_000_000,
         "sft_target_samples": 10_000_000,
         "pretrain_output": "pretrain_xxlarge.jsonl",
@@ -271,7 +271,7 @@ def merge_jsonl_files(input_paths, output_path, deduplicate=True):
 def main():
     parser = argparse.ArgumentParser(description="MiniMind 大规模数据集准备")
     parser.add_argument("--scale", type=str, default="small", choices=["small", "medium", "large"],
-                        help="数据规模: small(~500M), medium(~1.5B), large(~6B)")
+                        help="数据规模: small(~393M), medium(~1.39B), large(~5.78B)")
     parser.add_argument("--output_dir", type=str, default=DATA_DIR, help="输出目录")
     parser.add_argument("--pretrain_sources", nargs="+", default=None,
                         choices=list(PRETRAIN_SOURCES.keys()),

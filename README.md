@@ -256,10 +256,13 @@ $$R(\tau) = R_{\text{answer}} + R_{\text{tool}} + R_{\text{format}} + R_{\text{r
 |------|-------------|--------|--------|
 | minimind-3 | 768 | 8 | ~64M |
 | minimind-3-moe | 768 | 8 | ~198M-A64M |
-| minimind-5 | 1024 | 12 | ~186M |
-| minimind-6 | 1280 | 20 | ~500M |
-| minimind-7 | 2048 | 26 | ~1.5B |
-| minimind-8 | 4096 | 32 | ~6.1B |
+| minimind-5 | 1024 | 12 | ~108M |
+| minimind-6 | 1280 | 20 | ~393M |
+| minimind-7 | 2048 | 26 | ~1.39B |
+| minimind-8 | 4096 | 32 | ~5.78B |
+| minimind-8-moe | 2048 | 22 | ~6.37B 总 / ~2B 激活 |
+
+> 参数量按实际 tokenizer 词表 6400 重新核算（旧值误按 32000 计算，导致虚高）。
 
 ### 高级模块
 
@@ -271,6 +274,69 @@ $$R(\tau) = R_{\text{answer}} + R_{\text{tool}} + R_{\text{format}} + R_{\text{r
 | mHC + CSA | `model_advanced.py` | DeepSeek V4 风格流形约束 + 压缩稀疏注意力 |
 | MSA | `model_advanced.py` | MiniMax M3 风格稀疏注意力 |
 | Muon 优化器 | `trainer_utils.py` | Newton-Schulz 正交归一化，`--optimizer muon` |
+
+### 2026 前沿开源特性吸收（实验性，默认关闭）
+
+参考 DeepSeek-V4.1-Flash、MiniMax-M4、MiMo-V2.6-Pro 的公开技术报告，按“小模型 / 单机可训练”原则做了轻量迁移：
+
+| 来源特性 | 本项目实现 | 配置开关 | 状态 |
+|----------|-----------|----------|------|
+| MiMo 混合滑窗注意力 | `SlidingWindowAttention`：窗口 128 + 全局层兜底 | `hybrid_swa_enabled`, `swa_window`, `global_attn_every` | 已接入主干 |
+| MiniMax MSA2 | `MiniMaxSparseAttentionV2`：128Q:1KV、16-token 块、top-k 块、2 层前瞻索引 | `msa2_enabled`, `msa2_kv_heads`, `msa2_block_size`, `msa2_topk_blocks` | 已接入主干 |
+| DeepSeek Engram | `EngramConditionalMemory`：N-gram 多哈希查表 | `engram_enabled`, `engram_ngrams`, `engram_table_size` | 已接入主干 |
+| DeepSeek Single-Pass mHC | `SinglePassMHCConnection`：单次门控融合残差混合 | `single_pass_mhc` | 模块可用 |
+| DeepSeek CSA2 层次索引 | `HierarchicalSparseIndexer`：Full 建候选池，Reindex 池内筛选 | `csa2_enabled`, `csa2_pool_blocks`, `csa2_topk` | 模块可用 |
+| MiMo DFlash 草稿头 | `DFlashDraftHead`：单次前向并行预测多个未来 token | `draft_tokens` | 已接入 `generate()` 投机解码 |
+| MiniMax Muon 10 步 NS | `Muon/MixedMuonAdamW(ns_steps=10)` + 每头 QK-Norm | `ns_steps` | 已接入优化器 |
+
+> 未迁移的部分需要集群级系统支持：DeepSeek CED / FP4 KV / SSD 有界重放、MiniMax MFlashKV、MiMo 全模态编码器与大规模异步 RL。
+
+实验配置示例（从任意 `--config` JSON 加载）：
+
+```json
+{
+  "hidden_size": 768,
+  "num_hidden_layers": 8,
+  "num_attention_heads": 8,
+  "num_key_value_heads": 4,
+  "head_dim": 96,
+  "vocab_size": 6400,
+  "hybrid_swa_enabled": true,
+  "swa_window": 128,
+  "global_attn_every": 8,
+  "engram_enabled": true,
+  "engram_table_size": 65536,
+  "msa2_enabled": false,
+  "draft_tokens": 0
+}
+```
+
+已提供开箱即用的混合 SWA + Engram 档位：`minimind-3/config_3_frontier.json`（8 层、首末层全局注意力、中间滑动窗口 128、2/3/4-gram Engram）。可直接训练：
+
+```bash
+bash scripts/train_cloud.sh sft 3f
+# 或直接使用任意训练脚本
+python trainer/train_full_sft.py --config ../minimind-3/config_3_frontier.json
+```
+
+推理侧也已支持同一份配置：
+
+```bash
+python eval_llm.py --config minimind-3/config_3_frontier.json \
+  --weight full_sft_minimind-3-frontier
+python scripts/serve_openai_api.py --config minimind-3/config_3_frontier.json \
+  --weight full_sft_minimind-3-frontier
+```
+
+开启 `draft_tokens: N` 后，`generate()` 默认使用 DFlash 投机解码：目标模型一次前向验证多个草稿 token，接受前缀后追加校正/奖励 token；如需关闭，传 `use_draft=False`。`max_new_tokens` 仍然是生成 token 的硬上限。投机解码现在也会对草稿/bonus 应用重复惩罚，并在 `return_draft_stats=True` 时返回接受率统计；不支持的路径会给出警告而不是静默关闭。
+
+### 工程化补强
+
+- 训练入口（`train_pretrain.py` / `train_full_sft.py` / `train_agent.py`）统一暴露 `--optimizer adamw|muon`、`--ns_steps`、`--gradient_checkpointing`、`--use_fsdp`；FSDP 需通过 `torchrun` 启动。
+- LoRA、DPO、蒸馏已并入主线 `train_full_sft.py`：`--stage sft|dpo|distill` 切换阶段，`--use_lora 1` 只训练 LoRA 旁路。建议链路 `SFT → DPO（可选）→ RLAIF → Agent RL`。
+- `scripts/train_cloud.sh` 支持档位 `3f`（SWA+Engram）、`8m`（MoE），以及阶段 `dpo` / `distill` / `sft_lora` / `all_dpo`。
+- 权重加载统一使用 `weights_only=True`；`MiniMindRAG` 缺少 embedding/LLM 函数时显式报 `ValueError`。
+- 新增可重复运行的回归测试：`python tests/test_frontier_features.py`。
 
 ### Attention 三级路由
 
