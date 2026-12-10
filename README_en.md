@@ -20,7 +20,7 @@ An independent project extended from [MiniMind](https://github.com/jingyaogong/m
 - **SFT Tool-Call Mixing**: `SFTDataset` supports mixing tool-call samples by ratio (`--tool_call_ratio`), no separate training needed
 - **Automatic Data Generation**: `dataset/generate_agent_data.py` generates diverse agent training data with 10 multi-turn templates
 - **119 Evaluation Test Cases**: Covering all 23 tools + 10 multi-turn scenarios + benchmark mode
-- **Complete Training Pipeline**: Pretrain → SFT → RLAIF (PPO/GRPO/CISPO) → Agent RL, all core algorithms implemented from scratch
+- **Complete Training Pipeline**: Pretrain → SFT → DPO (optional) → RLAIF (PPO/GRPO/CISPO) → Agent RL; LoRA and knowledge distillation are integrated into the main entry, with optional FSDP / gradient checkpointing
 - **Advanced Architecture Modules**: In-Place TTT, cross-layer parameter sharing, MTP multi-token prediction, Muon optimizer, mHC+CSA+MSA attention
 - **Full-Modal Extension**: MiniMind-O Thinker-Talker dual-path architecture, supporting text/audio/visual modalities
 
@@ -32,7 +32,7 @@ An independent project extended from [MiniMind](https://github.com/jingyaogong/m
 minimind/
 ├── model/                           # Model definitions
 │   ├── model_minimind.py            # Core LLM (Dense + MoE + TTT + MTP)
-│   ├── model_advanced.py            # Advanced modules (mHC + CSA + MSA)
+│   ├── model_advanced.py            # Advanced modules (mHC + CSA + MSA + 2026 frontier ports)
 │   ├── model_omni.py                # Full-modal Thinker-Talker model
 │   ├── model_lora.py                # LoRA fine-tuning
 │   ├── minimind_rag.py              # RAG retrieval-augmented generation
@@ -40,14 +40,14 @@ minimind/
 │
 ├── trainer/                         # Training scripts
 │   ├── train_pretrain.py            # Pretraining
-│   ├── train_full_sft.py            # SFT fine-tuning (supports --tool_call_ratio)
-│   ├── train_lora.py                # LoRA fine-tuning
-│   ├── train_dpo.py                 # DPO alignment
+│   ├── train_full_sft.py            # Unified main entry (SFT / DPO / Distill / LoRA)
+│   ├── train_lora.py                # LoRA fine-tuning (integrated into main entry, kept)
+│   ├── train_dpo.py                 # DPO alignment (integrated into main entry, kept)
 │   ├── train_grpo.py                # GRPO (supports CISPO loss)
 │   ├── train_ppo.py                 # PPO
 │   ├── train_agent.py               # Agent RL tool-use training
 │   ├── agent_tools.py               # 23 tool definitions + ReAct/Plan-Execute templates
-│   ├── train_distillation.py        # Knowledge distillation
+│   ├── train_distillation.py        # Knowledge distillation (integrated into main entry, kept)
 │   ├── train_meta_ttt.py            # Meta-TTT
 │   ├── train_sft_omni.py            # Multimodal SFT
 │   ├── honest_training.py           # Honesty training rewards
@@ -70,11 +70,12 @@ minimind/
 ├── tests/                           # Tests
 │   ├── test_all.py                  # 27 unified tests
 │   ├── test_new_arch.py             # 54 new architecture tests
+│   ├── test_frontier_features.py    # 43 frontier regression tests
 │   └── benchmark_performance.py     # 19 performance benchmarks
 │
-├── webui/                           # Streamlit Web UI
+├── webui/                           # Flask WebUI (scripts/web_demo.py uses Streamlit)
 ├── mini-RAG/                        # External RAG system (LightRAG)
-└── minimind-3/                      # Model configs & Tokenizer
+└── minimind-3/                      # Model configs (incl. config_3_frontier.json) & Tokenizer
 ```
 
 ---
@@ -100,6 +101,7 @@ Place downloaded files in `./dataset/`. Core files:
 | `pretrain_t2t_mini.jsonl` | Pretraining | ~1.2 GB |
 | `sft_t2t_mini.jsonl` | SFT fine-tuning | ~1.6 GB |
 | `rlaif.jsonl` | RLAIF training | ~24 MB |
+| `dpo.jsonl` | DPO preference data (optional stage) | bring your own |
 | `agent_rl.jsonl` | Agent RL training | ~86 MB |
 | `agent_rl_math.jsonl` | Agent RL math | ~18 MB |
 
@@ -121,7 +123,22 @@ python train_full_sft.py
 python train_full_sft.py --tool_call_ratio 0.2 --tool_call_data_path ../dataset/agent_rl.jsonl
 ```
 
-**3. RLAIF (optional)**
+**3. LoRA / DPO / Distillation (optional stages in train_full_sft.py)**
+
+```bash
+# LoRA: freeze the backbone and train only the LoRA bypass
+python train_full_sft.py --use_lora 1 --lora_rank 16 --lora_name lora_sft
+# DPO: optional alignment between SFT and RLAIF
+python train_full_sft.py --stage dpo --data_path ../dataset/dpo.jsonl \
+  --from_weight full_sft --ref_weight full_sft --beta 0.1
+# Distillation: teacher provides KL supervision
+python train_full_sft.py --stage distill --teacher_config ../minimind-3/config_8.json \
+  --teacher_weight full_sft_2048 --distill_alpha 0.5 --distill_temperature 1.5
+```
+
+One-click stages: `sft_lora` / `dpo` / `distill`; full chain with DPO: `all_dpo`.
+
+**4. RLAIF (optional)**
 
 ```bash
 # GRPO
@@ -132,7 +149,7 @@ python train_ppo.py
 python train_grpo.py --loss_type cispo
 ```
 
-**4. Agent RL Training**
+**5. Agent RL Training**
 
 ```bash
 # Default torch rollout
@@ -147,7 +164,7 @@ python train_agent.py --config ../minimind-3/config_8.json
 python train_agent.py --rollout_engine sglang --sglang_base_url http://localhost:8998
 ```
 
-**5. Generate Agent Training Data**
+**6. Generate Agent Training Data**
 
 ```bash
 python dataset/generate_agent_data.py --output dataset/agent_rl.jsonl --num_samples 10000
@@ -328,11 +345,25 @@ python tests/test_new_arch.py
 
 # Performance benchmarks (19 items, including long-context stress tests)
 python tests/benchmark_performance.py
+
+# Frontier regression (43 items, including SFT/DPO/distill smoke tests)
+python tests/test_frontier_features.py
 ```
 
 ---
 
 ## Changelog
+
+<details>
+<summary>2026-12</summary>
+
+- Ported DeepSeek-V4.1 / MiniMax-M4 / MiMo-V2.6 frontier structures: hybrid-SWA, MSA2, Engram, CSA2, Single-Pass mHC, DFlash speculative decoding
+- Added `minimind-3/config_3_frontier.json` and `train_cloud.sh` stages `3f` / `8m`
+- Integrated LoRA, DPO and knowledge distillation into `train_full_sft.py`; main trainers now support Muon / FSDP / gradient checkpointing
+- Fixed vocabulary mismatch (32000 → 6400), duplicated prefill input, dependency list and safe weight loading
+- Added 43 frontier regression checks
+
+</details>
 
 <details>
 <summary>2026-06</summary>
@@ -348,7 +379,7 @@ python tests/benchmark_performance.py
 <details>
 <summary>2026-05</summary>
 
-- MiniMind-5 as default training config (~186M)
+- MiniMind-5 as default training config (~108M after recalculation with the 6400-token vocabulary)
 - In-Place TTT, cross-layer parameter sharing, MTP multi-token prediction
 - Muon optimizer, mHC+CSA+MSA advanced attention
 - Meta-TTT meta-learning, honesty training & confidence calibration

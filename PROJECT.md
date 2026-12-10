@@ -7,7 +7,7 @@
 
 ## 1. 高级模块详解 (model_advanced.py)
 
-基于 DeepSeek V4 论文 (arxiv:2512.24880) 实现：
+基础部分基于 DeepSeek V4 论文 (arxiv:2512.24880) 实现，第 6 节另收录 MiniMax-M4 / MiMo-V2.6 等 2026 前沿结构的轻量迁移：
 
 ### mHC — Manifold-Constrained Hyper-Connections
 
@@ -50,12 +50,12 @@ out, cache = block(hidden_states, position_embeddings)
 
 | 类 | 说明 |
 |------|------|
-| `newton_schulz_5(G)` | 将梯度矩阵投影到最近正交矩阵（三次多项式初始化 + 5 次 NS 迭代） |
+| `newton_schulz(G, eps, n_iters)` | 将梯度矩阵投影到最近正交矩阵（三次多项式初始化；默认 5 次迭代） |
 | `Muon` | 纯 Muon 优化器，所有参数用 NS 归一化 |
 | `MixedMuonAdamW` | 混合优化器：≥2D 大矩阵 → Muon，1D/小矩阵 → AdamW |
 | `create_muon_optimizer(model)` | 工厂函数，返回 MixedMuonAdamW |
 
-使用方式：`--optimizer muon`
+使用方式：`--optimizer muon --ns_steps 10`（M4 建议 10 步，默认 5 步）
 
 ---
 

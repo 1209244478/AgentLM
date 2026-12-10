@@ -20,7 +20,7 @@
 - **SFT 工具调用混合**：`SFTDataset` 支持按比例混合工具调用样本（`--tool_call_ratio`），无需额外独立训练
 - **自动数据生成**：`dataset/generate_agent_data.py` 可生成多样化 Agent 训练数据，含 10 种多轮模板
 - **119 个评估测试用例**：覆盖全部 23 个工具 + 10 个多轮场景 + 基准评测模式
-- **完整训练链路**：Pretrain → SFT → RLAIF (PPO/GRPO/CISPO) → Agent RL，所有核心算法从 0 实现
+- **完整训练链路**：Pretrain → SFT → DPO（可选）→ RLAIF (PPO/GRPO/CISPO) → Agent RL；LoRA 与知识蒸馏已并入主线入口，FSDP / 梯度检查点可选
 - **高级架构模块**：In-Place TTT、跨层参数共享、MTP 多 Token 预测、Muon 优化器、mHC+CSA+MSA 注意力
 - **全模态扩展**：MiniMind-O Thinker-Talker 双路径架构，支持文本/音频/视觉三模态
 
@@ -32,7 +32,7 @@
 minimind/
 ├── model/                           # 模型定义
 │   ├── model_minimind.py            # 核心 LLM（Dense + MoE + TTT + MTP）
-│   ├── model_advanced.py            # 高级模块（mHC + CSA + MSA）
+│   ├── model_advanced.py            # 高级模块（mHC + CSA + MSA + 2026 前沿轻量迁移）
 │   ├── model_omni.py                # 全模态 Thinker-Talker 模型
 │   ├── model_lora.py                # LoRA 微调
 │   ├── minimind_rag.py              # RAG 检索增强
@@ -40,14 +40,14 @@ minimind/
 │
 ├── trainer/                         # 训练脚本
 │   ├── train_pretrain.py            # 预训练
-│   ├── train_full_sft.py            # SFT 微调（支持 --tool_call_ratio）
-│   ├── train_lora.py                # LoRA 微调
-│   ├── train_dpo.py                 # DPO 对齐
+│   ├── train_full_sft.py            # 主线统一入口（SFT / DPO / 蒸馏 / LoRA）
+│   ├── train_lora.py                # LoRA 微调（已并入主线，脚本保留）
+│   ├── train_dpo.py                 # DPO 对齐（已并入主线，脚本保留）
 │   ├── train_grpo.py                # GRPO（支持 CISPO loss）
 │   ├── train_ppo.py                 # PPO
 │   ├── train_agent.py               # Agent RL 工具使用训练
 │   ├── agent_tools.py               # 23 个工具定义 + ReAct/Plan-Execute 模板
-│   ├── train_distillation.py        # 知识蒸馏
+│   ├── train_distillation.py        # 知识蒸馏（已并入主线，脚本保留）
 │   ├── train_meta_ttt.py            # Meta-TTT
 │   ├── train_sft_omni.py            # 多模态 SFT
 │   ├── honest_training.py           # 诚实训练奖励
@@ -70,11 +70,12 @@ minimind/
 ├── tests/                           # 测试
 │   ├── test_all.py                  # 27 项统一测试
 │   ├── test_new_arch.py             # 54 项新架构测试
+│   ├── test_frontier_features.py    # 43 项前沿特性回归
 │   └── benchmark_performance.py     # 19 项性能基准
 │
-├── webui/                           # Streamlit Web UI
+├── webui/                           # Flask WebUI（scripts/web_demo.py 为 Streamlit）
 ├── mini-RAG/                        # 外挂 RAG 系统 (LightRAG)
-└── minimind-3/                      # 模型配置与 Tokenizer
+└── minimind-3/                      # 模型配置（含 config_3_frontier.json）与 Tokenizer
 ```
 
 ---
@@ -100,6 +101,7 @@ pip install flash-attn --no-build-isolation
 | `pretrain_t2t_mini.jsonl` | 预训练 | ~1.2 GB |
 | `sft_t2t_mini.jsonl` | SFT 微调 | ~1.6 GB |
 | `rlaif.jsonl` | RLAIF 训练 | ~24 MB |
+| `dpo.jsonl` | DPO 偏好对齐（可选阶段） | 自备 |
 | `agent_rl.jsonl` | Agent RL 训练 | ~86 MB |
 | `agent_rl_math.jsonl` | Agent RL 数学 | ~18 MB |
 
@@ -121,7 +123,22 @@ python train_full_sft.py
 python train_full_sft.py --tool_call_ratio 0.2 --tool_call_data_path ../dataset/agent_rl.jsonl
 ```
 
-**3. RLAIF（可选）**
+**3. LoRA / DPO / 蒸馏（主线可选阶段，均在 train_full_sft.py 中）**
+
+```bash
+# LoRA：冻结主干，只训练 LoRA 旁路
+python train_full_sft.py --use_lora 1 --lora_rank 16 --lora_name lora_sft
+# DPO：SFT 之后、RLAIF 之前的可选对齐
+python train_full_sft.py --stage dpo --data_path ../dataset/dpo.jsonl \
+  --from_weight full_sft --ref_weight full_sft --beta 0.1
+# 蒸馏：教师模型提供 KL 监督
+python train_full_sft.py --stage distill --teacher_config ../minimind-3/config_8.json \
+  --teacher_weight full_sft_2048 --distill_alpha 0.5 --distill_temperature 1.5
+```
+
+一键脚本对应阶段：`sft_lora` / `dpo` / `distill`，完整链路可用 `all_dpo`。
+
+**4. RLAIF（可选）**
 
 ```bash
 # GRPO
@@ -132,7 +149,7 @@ python train_ppo.py
 python train_grpo.py --loss_type cispo
 ```
 
-**4. Agent RL 训练**
+**5. Agent RL 训练**
 
 ```bash
 # 默认 torch rollout
@@ -147,7 +164,7 @@ python train_agent.py --config ../minimind-3/config_8.json
 python train_agent.py --rollout_engine sglang --sglang_base_url http://localhost:8998
 ```
 
-**5. 生成 Agent 训练数据**
+**6. 生成 Agent 训练数据**
 
 ```bash
 python dataset/generate_agent_data.py --output dataset/agent_rl.jsonl --num_samples 10000
@@ -381,11 +398,25 @@ python tests/test_new_arch.py
 
 # 性能基准（19 项，含长上下文压力测试）
 python tests/benchmark_performance.py
+
+# 前沿特性回归（43 项，含 SFT/DPO/蒸馏三阶段冒烟）
+python tests/test_frontier_features.py
 ```
 
 ---
 
 ## 更新日志
+
+<details>
+<summary>2026-12</summary>
+
+- 吸收 DeepSeek-V4.1 / MiniMax-M4 / MiMo-V2.6 前沿结构：hybrid-SWA、MSA2、Engram、CSA2、Single-Pass mHC、DFlash 投机解码
+- 新增 `minimind-3/config_3_frontier.json` 可训练档位与 `train_cloud.sh` 的 `3f` / `8m` 档位
+- LoRA、DPO、知识蒸馏并入 `train_full_sft.py` 主线；三个主训练脚本统一支持 Muon / FSDP / 梯度检查点
+- 修正词表不一致（32000 → 6400）、prefill 重复输入、依赖清单与权重加载安全问题
+- 新增 43 项前沿特性回归测试
+
+</details>
 
 <details>
 <summary>2026-06</summary>
@@ -401,7 +432,7 @@ python tests/benchmark_performance.py
 <details>
 <summary>2026-05</summary>
 
-- MiniMind-5 成为默认训练配置（~186M）
+- MiniMind-5 成为默认训练配置（按 6400 词表重算为 ~108M）
 - In-Place TTT、跨层参数共享、MTP 多 Token 预测
 - Muon 优化器、mHC+CSA+MSA 高级注意力
 - Meta-TTT 元学习、诚实训练与置信度校准
